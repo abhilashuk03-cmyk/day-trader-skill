@@ -2,16 +2,43 @@
 
 11 Claude skills for day trading: scan thousands of charts, track breaking news, time every entry and exit, and replay every outcome before you risk a dollar.
 
+> **This is a fork** of [Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill)
+> that adds **Indian stocks (NSE / BSE)**: IST hours and NSE holidays, the NSE
+> stock list and Nifty indexes, NSE tick sizes, Indian intraday charges in
+> every max loss, NSE filings and results, and Zerodha Kite order tickets.
+> The US mode works exactly as upstream. See [Indian stocks](#indian-stocks-nse--bse).
+
 Free, MIT, no signup, no API key. The tools are plain Python that read free
 public data: Yahoo Finance charts, Nasdaq Trader's symbol lists, SEC EDGAR
-and the House Clerk.
+and the House Clerk in the US; the NSE's stock lists, announcements and
+results filings in India.
 
-One scans thousands of charts for setups. Another tracks breaking news on
-every stock you watch. One watches a setup bar by bar and tells you the moment
-to get in, and another sets your stop and your target before you do. And the
-craziest one is the Time Machine: before you risk a dollar, it replays the
-rest of the session 10,000 times from the stock's own recent bars, plus every
-past day the same setup fired, and tells you the honest odds.
+## What it does
+
+It is a study and discipline kit, not a prediction machine. Each skill is a
+short instruction file plus a small Python tool, and each one saves its result
+in a `trader/` folder for the next:
+
+```
+scanner -> news -> entry -> exit -> timemachine -> budget -> risk -> broker   (one trade)
+alerts: stop, target, out by your flat-by time                               (while it is open)
+news / analyst / pelosi                                                       (on a schedule)
+```
+
+1. The **scanner** reads the whole stock list and lists the charts that match a
+   setup (opening-range breakouts, 20-day highs, bull flags, oversold bounces).
+2. **News** shows the latest headlines and company filings for them.
+3. The **entry timer** watches a setup bar by bar and says the moment it triggers.
+4. The **exit planner** sets the stop, the target and the time to be out, before you buy.
+5. The **Time Machine** replays the rest of the day 10,000 times from the stock's
+   own recent bars, plus every past day the rule fired, and gives the honest odds.
+6. The **budget manager** picks the shares so a stop-out loses no more than your
+   limit (charges included in India).
+7. The **risk manager** checks the order against all your rules: PASS or BLOCK.
+8. The **order executor** shows a plain ticket, records your yes and gives the
+   exact broker call. Paper trading is the default.
+9. **Alerts** ring at the stop, the target and the close; the **earnings analyst**
+   sums up a company's quarters; the **Pelosi tracker** reads US Congress trades.
 
 And no trade goes through until you say yes. Nothing in this pack can place
 an order on its own. Paper trading is the default.
@@ -26,7 +53,7 @@ an order on its own. Paper trading is the default.
 Paste this into Claude:
 
 ```
-https://github.com/Jakeschincariol/day-trader-skill
+https://github.com/abhilashuk03-cmyk/day-trader-skill
 
 install skill
 ```
@@ -34,7 +61,7 @@ install skill
 Or as a plugin, in Claude Code:
 
 ```
-/plugin marketplace add Jakeschincariol/day-trader-skill
+/plugin marketplace add abhilashuk03-cmyk/day-trader-skill
 /plugin install day-trader-skill@day-trader-skill
 ```
 
@@ -43,7 +70,7 @@ Claude Code namespaces plugin skills, so installed as a plugin they show up as
 plain `/trader-scanner`:
 
 ```bash
-git clone https://github.com/Jakeschincariol/day-trader-skill.git
+git clone https://github.com/abhilashuk03-cmyk/day-trader-skill.git
 cp -r day-trader-skill/trader-* ~/.claude/skills/
 ```
 
@@ -52,10 +79,12 @@ Project-local instead of global: copy the same folders into your repo's
 top of a chat and it runs as a mode. You lose the Python tools, but the method
 works.
 
-The tools need Python 3.8 or newer. Nothing to pip install. The SEC tools
-(news filings, the analyst) ask you to identify yourself: put your name and
-email in `trader/config.json` (`"sec_user_agent": "Your Name you@example.com"`)
-or in the `SEC_USER_AGENT` environment variable.
+The tools need Python 3.8 or newer. Nothing to pip install. Check the install
+with `python3 -m unittest discover -s tests` (it runs offline). In the US the
+SEC tools (news filings, the analyst) ask you to identify yourself: put your
+name and email in `trader/config.json` (`"sec_user_agent": "Your Name
+you@example.com"`) or in the `SEC_USER_AGENT` environment variable. India
+needs no key.
 
 ## The eleven
 
@@ -154,10 +183,38 @@ real XBRL facts. They reproduce every number in the example above.
 
 ## Indian stocks (NSE / BSE)
 
-Every skill also works on Indian stocks. Copy
-`trader-budget/config.example.in.json` to `trader/config.json` (it sets
-`"market": "IN"`), or add `--market IN` to any tool, or export
-`TRADER_MARKET=IN`. US stays the default.
+Every skill also works on Indian stocks. US stays the default; switch with
+`"market": "IN"` in `trader/config.json`, `--market IN` on any tool, or
+`TRADER_MARKET=IN`.
+
+### Quick start
+
+1. Make a working folder and give it the India config. The tools read and
+   write `trader/` in the folder you run them from.
+
+   ```bash
+   mkdir -p ~/trading/trader && cd ~/trading
+   cp /path/to/day-trader-skill/trader-budget/config.example.in.json trader/config.json
+   ```
+
+2. Edit `trader/config.json`: your `budget` and `max_loss_per_trade_inr`, in
+   rupees. Keep `"paper": true`.
+3. Build the stock list once a week, and check the clock:
+
+   ```bash
+   S=/path/to/day-trader-skill
+   python3 $S/trader-scanner/scan.py universe --index nifty500
+   python3 $S/trader-alerts/alerts.py clock          # NSE OPEN or closed, in IST
+   ```
+
+   If the NSE refuses the download, save `ind_nifty500list.csv` (or
+   `EQUITY_L.csv`) from nseindia.com in a browser and run
+   `universe --index nifty500 --offline FOLDER`.
+4. Trade on paper for a few weeks. In Claude, just ask: "scan NSE for
+   opening-range breakouts", "plan an entry on RELIANCE", "replay it", "size it".
+5. Only then, if you want, connect Zerodha (below) and set `"paper": false`.
+
+### What changes
 
 | | US (default) | India (`"market": "IN"`) |
 | --- | --- | --- |
@@ -173,6 +230,8 @@ Every skill also works on Indian stocks. Copy
 | Broker | Alpaca (paper) or IBKR | Zerodha Kite MCP: an MIS entry, then a stop-loss order; the target is an alert |
 | Pelosi Tracker | yes | US only |
 
+### The walk-through
+
 The same walk-through for an Indian stock (the tests replay it offline on
 `tests/fixtures/india`, a synthetic RELIANCE session, not real prices):
 
@@ -185,6 +244,15 @@ python3 trader-timemachine/timemachine.py run --market IN --until 15:10
 python3 trader-budget/size.py --market IN --write                       # charges counted in the max loss
 python3 trader-risk/check.py --market IN
 python3 trader-broker/ticket.py show --market IN                        # Kite place_order calls
+```
+
+### Zerodha Kite
+
+Add Zerodha's official MCP server to Claude Desktop and set its order tools
+(place_order, modify_order, cancel_order) to "Needs approval":
+
+```json
+{"mcpServers": {"kite": {"command": "npx", "args": ["mcp-remote", "https://mcp.kite.trade/mcp"]}}}
 ```
 
 Two things differ at the broker. Kite has no paper account, so with
