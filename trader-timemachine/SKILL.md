@@ -149,6 +149,14 @@ the user should hear before `/trader-budget` sizes 8 shares.
 - Always say the seed, so any run can be repeated.
 - One plan per run. A changed entry, stop, target or date is a new run.
 
+## India (NSE / BSE)
+
+With `"market": "IN"` a full session is 75 five-minute bars, 9:15 AM to 3:30 PM
+IST, and the history replay rounds its stops to the NSE tick. Use
+`--until 15:10` (or your flat_by) so each replay ends before the broker's
+square-off. The verdict does not count charges: trader-budget shows what they
+take from each round trip.
+
 ## What it never does
 
 It never places an order, never sizes a position, never changes the plan,

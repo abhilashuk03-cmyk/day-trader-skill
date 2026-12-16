@@ -132,6 +132,12 @@ does not click it or automate it. The route:
    and you write it up in the same shape as the House rows, with the report
    link, and the same 45-day caveat.
 
+## India
+
+This one is US only: it reads US Congress disclosures of US stocks. With
+`"market": "IN"` it still runs and says so; the tickers it finds do not trade
+on the NSE.
+
 ## What it never does
 
 - Never says or implies a member has inside information, or that copying a

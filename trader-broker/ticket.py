@@ -31,6 +31,10 @@ work around the one moment that matters, your yes:
 
 Everything is written to trader/state/broker.json (append only). Dates are
 New York dates; --now "2026-10-19 10:15" pins the clock.
+
+India: with "market": "IN" and "broker": "kite" the ticket is Zerodha Kite's place_order:
+an MIS entry, then a SELL stop-loss (SL) once it fills; the target is an alert. Kite has no
+paper account: with "paper": true nothing is sent and fills are recorded by hand.
 """
 
 import argparse
@@ -78,11 +82,72 @@ def eastern_offset(utc):
     return -4 if start <= naive < end else -5
 
 
-def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
+# ---------------------------------------------------------------- market: US (New York) or IN (India)
+# Pick the market with "market": "IN" in trader/config.json, the TRADER_MARKET
+# environment variable, or --market IN. US is the default. India has one clock
+# all year (UTC+5:30, no daylight time).
+
+MARKETS = {
+    "US": {"code": "US", "exchange": "NYSE", "tz": "ET", "place": "New York", "clock": "New York", "cur": "$",
+           "defaults": {"no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55"}},
+    "IN": {"code": "IN", "exchange": "NSE", "tz": "IST", "place": "India", "clock": "IST", "cur": "Rs ",
+           "defaults": {"no_entries_before": "09:30", "no_entries_after": "14:45", "flat_by": "15:10"}},
+}
+MARKET = "US"
+MKT = MARKETS["US"]
+CUR = "$"
 
 
-def eastern_to_utc(local):
+def set_market(code):
+    """Switch this tool's clock and money label to one market."""
+    global MARKET, MKT, CUR
+    code = str(code or "US").strip().upper()
+    if code in ("INDIA", "NSE", "BSE"):
+        code = "IN"
+    if code in ("USA", "NYSE", "NASDAQ"):
+        code = "US"
+    if code not in MARKETS:
+        raise ValueError("market is US or IN, not %r" % code)
+    MARKET, MKT = code, MARKETS[code]
+    CUR = MKT["cur"]
+    return code
+
+
+def market_of(flag=None, config_path="trader/config.json"):
+    """--market, then TRADER_MARKET, then "market" in trader/config.json, then US."""
+    if flag:
+        return flag
+    if os.environ.get("TRADER_MARKET"):
+        return os.environ["TRADER_MARKET"]
+    try:
+        with open(config_path or "trader/config.json", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if isinstance(doc, dict) and doc.get("market"):
+            return doc["market"]
+    except (OSError, ValueError):
+        pass
+    return "US"
+
+
+def C(text):
+    """A message with $ for money, in the market's currency (Rs for India)."""
+    return text if CUR == "$" else text.replace("$", CUR)
+
+
+def local_offset(utc):
+    """Hours from UTC for the market's clock: India +5.5 all year, New York -4 or -5."""
+    return 5.5 if MARKET == "IN" else eastern_offset(utc)
+
+
+def to_local(utc):
+    """naive UTC -> naive market time (New York or India). Never uses the machine's time zone."""
+    return utc.replace(tzinfo=None) + datetime.timedelta(hours=local_offset(utc))
+
+
+def local_to_utc(local):
+    """naive market time -> naive UTC."""
+    if MARKET == "IN":
+        return local - datetime.timedelta(hours=5, minutes=30)
     for off in (-4, -5):
         utc = local - datetime.timedelta(hours=off)
         if eastern_offset(utc) == off:
@@ -90,24 +155,32 @@ def eastern_to_utc(local):
     return local + datetime.timedelta(hours=5)
 
 
+# the old names, kept so earlier scripts and tests keep working
+to_eastern = to_local
+eastern_to_utc = local_to_utc
+
+
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
+    """ISO time -> naive UTC. A time without an offset is market time (New York or India)."""
     if not text:
         return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
     t = text.strip().replace("Z", "+00:00")
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise TicketError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
+        raise TicketError("--now wants a time like \"2026-10-19 10:15\" (%s) or ...Z (UTC)" % MKT["place"])
     if dt.tzinfo is None:
-        return eastern_to_utc(dt)
+        return local_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
 def ny_iso(now_utc):
-    """naive UTC -> "2026-10-19T10:15:00-04:00" (New York wall clock with its offset)."""
+    """naive UTC -> "2026-10-19T10:15:00-04:00": market wall clock with its offset
+    (New York -04:00 / -05:00, India +05:30)."""
+    if MARKET == "IN":
+        return "%s+05:30" % to_local(now_utc).replace(microsecond=0).isoformat()
     off = eastern_offset(now_utc)
-    return "%s%+03d:00" % (to_eastern(now_utc).replace(microsecond=0).isoformat(), off)
+    return "%s%+03d:00" % (to_local(now_utc).replace(microsecond=0).isoformat(), off)
 
 
 # ---------------------------------------------------------------- files
@@ -179,7 +252,7 @@ def tool_input(order):
 def _money(v):
     f = float(v)
     s = "{:,.2f}".format(f)
-    return "$" + (s[:-3] if s.endswith(".00") else s)
+    return CUR + (s[:-3] if s.endswith(".00") else s)
 
 
 def _p(v):
@@ -347,14 +420,116 @@ def kind_of(order, rv):
     return "entry" if str(order.get("side", "")).lower() == "buy" else "exit"
 
 
+# ---------------------------------------------------------------- India: Zerodha's Kite MCP server
+# Kite has no bracket orders for stocks and no paper account. A day trade is two
+# place_order calls: the MIS entry now, then a stop-loss SELL once the entry has
+# filled. The target is watched by trader-alerts; when it rings, cancel the
+# stop-loss and sell (ticket.py flatten). Two resting sells for the same shares
+# could both fill and leave you short, so the pack never places the target as an order.
+KITE_TOOL = "place_order"
+STOP_LIMIT_BUFFER_PCT = 0.5     # an SL order's limit sits this far under its trigger
+
+
+def nse_tick(price):
+    """NSE price step: 0.01 under Rs 250, 0.05 to 1,000, 0.10 to 5,000, 0.50 to 10,000,
+    1.00 to 20,000, 5.00 above (from April 15, 2025; NSE reviews it monthly)."""
+    p = float(price)
+    if p < 250:
+        return 0.01
+    for top, tick in ((1000, 0.05), (5000, 0.10), (10000, 0.50), (20000, 1.00)):
+        if p <= top:
+            return tick
+    return 5.00
+
+
+def _ticks_down(x, tick):
+    return round(int(round(x * 100)) // int(round(tick * 100)) * tick, 2)
+
+
+def kite_symbol(sym):
+    """(exchange, tradingsymbol): RELIANCE -> NSE RELIANCE, RELIANCE.BO -> BSE RELIANCE."""
+    s = str(sym or "").strip().upper()
+    if s.endswith(".BO"):
+        return "BSE", s[:-3]
+    if s.endswith(".NS"):
+        s = s[:-3]
+    return "NSE", s
+
+
+def kite_calls(order, cfg=None):
+    """The Kite place_order calls for one ticket: [(when, arguments)]."""
+    cfg = cfg or {}
+    exch, tsym = kite_symbol(order.get("symbol"))
+    side = str(order.get("side", "")).upper()
+    q = _f(order.get("qty"))
+    if q is None or q <= 0 or q != int(q):
+        raise TicketError("Kite needs whole shares (qty), not a notional amount")
+    typ = str(order.get("type", "market")).lower()
+    first = {"variety": "regular", "exchange": exch, "tradingsymbol": tsym, "transaction_type": side,
+             "quantity": int(q), "product": "MIS", "order_type": "LIMIT" if typ == "limit" else "MARKET",
+             "validity": "DAY", "tag": "daytrader"}
+    if typ == "limit":
+        first["price"] = float(order["limit_price"])
+    elif typ not in ("market",):
+        raise TicketError("this pack sends Kite market or limit orders only (got %s)" % typ)
+    calls = [("now", first)]
+    stop = _f(order.get("stop_loss_stop_price"))
+    if side == "BUY" and stop:
+        buf = float(cfg.get("stop_limit_buffer_pct", STOP_LIMIT_BUFFER_PCT))
+        tick = nse_tick(stop)
+        limit = _ticks_down(stop * (1 - buf / 100.0), tick)
+        if limit >= stop:
+            limit = round(stop - tick, 2)
+        calls.append(("after the entry fills", {
+            "variety": "regular", "exchange": exch, "tradingsymbol": tsym, "transaction_type": "SELL",
+            "quantity": int(q), "product": "MIS", "order_type": "SL", "trigger_price": stop, "price": limit,
+            "validity": "DAY", "tag": "daytrader-stop"}))
+    return calls
+
+
+def broker_of(cfg):
+    """alpaca / ibkr in the US, kite in India. Alpaca and IBKR here are wired for US stocks."""
+    b = str(cfg.get("broker") or ("kite" if MARKET == "IN" else "alpaca")).lower()
+    if MARKET == "IN" and b != "kite":
+        raise TicketError("broker %r is wired for US stocks in this pack: set \"broker\": \"kite\" in "
+                          "trader/config.json for NSE / BSE orders" % b)
+    if MARKET == "US" and b == "kite":
+        raise TicketError("Kite trades Indian stocks: set \"market\": \"IN\" in trader/config.json")
+    return b
+
+
+def kite_lines(order, cfg, paper):
+    lines = []
+    if paper:
+        lines.append("  PAPER: Kite has no paper account, so nothing goes to Zerodha. After your yes,")
+        lines.append("  record a simulated fill at the trigger price: ticket.py fill --symbol ... --price P")
+        return lines
+    steps = kite_calls(order, cfg)
+    lines.append("  Claude will call Kite's place_order %s:" % ("twice" if len(steps) > 1 else "once"))
+    for k, (when, args) in enumerate(steps, 1):
+        lines.append("  %d. %s:" % (k, when))
+        for l in json.dumps(args, indent=2).splitlines():
+            lines.append("    " + l)
+    if len(steps) > 1:
+        lines.append("  Kite has no bracket order for stocks: the stop-loss goes in only once the entry has")
+        lines.append("  filled. The target %s is an alert (trader-alerts); when it rings, cancel the"
+                     % _p(order.get("take_profit_limit_price") or 0))
+        lines.append("  stop-loss order and sell with ticket.py flatten. Never leave two sells resting.")
+    lines.append("  An MIS position your broker still sees near 3:15 to 3:25 PM is squared off for a fee.")
+    return lines
+
+
 # ---------------------------------------------------------------- rendering
 
 def render(order, idx, total, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
-    broker = str(cfg.get("broker", "alpaca")).lower()
+    broker = broker_of(cfg)
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
-    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
+    if broker == "kite" and paper:
+        acct = "PAPER (simulated here, nothing goes to Zerodha)"
+    name = {"ibkr": "Interactive Brokers", "kite": "Zerodha Kite"}.get(broker, "Alpaca")
+    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, name)]
     for part in plain_parts(order):
         lines.append("  " + part)
     if order.get("why"):
@@ -365,6 +540,8 @@ def render(order, idx, total, cfg, risk, state, today):
     if broker == "ibkr":
         lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your")
         lines.append("  IBKR account, and it only goes to the market after you approve it there.")
+    elif broker == "kite":
+        lines.extend(kite_lines(order, cfg, paper))
     else:
         lines.append("  Claude will call place_stock_order with exactly:")
         for l in json.dumps(tool_input(order), indent=2).splitlines():
@@ -374,7 +551,7 @@ def render(order, idx, total, cfg, risk, state, today):
             lines.append("  that cancel each other: when one fills, the other is canceled.")
     if ready:
         lines.append("  Reply \"yes\" to place this one order, or \"no\" to skip it.")
-        if broker != "ibkr":
+        if broker != "ibkr" and not (broker == "kite" and paper):
             lines.append("  Claude's own card then asks again: Allow once places it, Deny stops it.")
     return "\n".join(lines), ready
 
@@ -382,11 +559,17 @@ def render(order, idx, total, cfg, risk, state, today):
 def ticket_json(order, idx, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
     loss, stop = max_loss(order)
-    return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
-            "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
-            "tool_input": tool_input(order), "why": order.get("why", ""),
-            "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
+    broker = broker_of(cfg)
+    out = {"index": idx, "ready": ready, "status": label, "plain": plain(order),
+           "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
+           "broker": broker, "tool": "place_stock_order",
+           "tool_input": tool_input(order), "why": order.get("why", ""),
+           "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
+    if broker == "kite":
+        out["tool"] = KITE_TOOL
+        out["kite_calls"] = [{"when": w, "arguments": x} for w, x in kite_calls(order, cfg)]
+        out["tool_input"] = out["kite_calls"][0]["arguments"]
+    return out
 
 
 # ---------------------------------------------------------------- fills -> portfolio
@@ -453,7 +636,7 @@ def log_fill(state_path, now, today, symbol, side, qty, price):
 
 def _clock(a):
     now = parse_now(getattr(a, "now", None))
-    today = getattr(a, "today", None) or to_eastern(now).date().isoformat()
+    today = getattr(a, "today", None) or to_local(now).date().isoformat()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", today):
         raise TicketError("--today wants a date like 2026-10-19")
     return now, today
@@ -512,12 +695,25 @@ def cmd_approve(a):
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order), "status": "approved", "reply": a.reply,
-           "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
+           "paper": bool(cfg.get("paper", True)), "broker": broker_of(cfg)}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
-    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
+    broker = broker_of(cfg)
+    if broker == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
+    elif broker == "kite" and cfg.get("paper", True):
+        print("Paper mode: do NOT call Kite. Record the simulated fill: ticket.py fill --symbol %s --side %s "
+              "--qty %s --price P" % (rec["symbol"], rec["side"], _str_num(order.get("qty"))))
+    elif broker == "kite":
+        steps = kite_calls(order, cfg)
+        print("Now call Kite's place_order with exactly:")
+        print(json.dumps(steps[0][1], indent=2))
+        if len(steps) > 1:
+            print("Once it has filled (check get_orders), place the stop-loss, which your yes covers too:")
+            print(json.dumps(steps[1][1], indent=2))
+        print("Claude's card shows Allow once / Deny for each call. Then: ticket.py result --index %d --status "
+              "placed|denied|failed" % a.index)
     else:
         print("Now call place_stock_order with exactly:")
         print(json.dumps(tool_input(order), indent=2))
@@ -572,7 +768,7 @@ def cmd_result(a):
 def cmd_fill(a):
     cfg = read_json(a.config, "config", required=False) or {}
     now = parse_now(a.now)
-    date = a.date or to_eastern(now).date().isoformat()
+    date = a.date or to_local(now).date().isoformat()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-10-19")
     pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
@@ -602,9 +798,9 @@ def cmd_flatten(a):
                               "%s) and pass --qty if you do hold some" % (sym, a.portfolio, sym))
     plan = read_json(a.plan, "plan", required=False) or {}
     flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
-        or cfg.get("flat_by") or "15:55"
+        or cfg.get("flat_by") or MKT["defaults"]["flat_by"]
     order = {"symbol": sym, "side": "sell", "qty": _str_num(qty), "type": "market", "time_in_force": "day",
-             "why": "flat by %s New York: closes the %s day trade before the close (qty from %s)"
+             "why": ("flat by %s " + MKT["clock"] + ": closes the %s day trade before the close (qty from %s)")
              % (flat_by, sym, source)}
     old = read_json(a.orders, "orders", required=False)
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
@@ -613,7 +809,7 @@ def cmd_flatten(a):
            "note": "Flatten ticket. Nothing is placed until trader-risk passes it and you say yes in the chat.",
            "source": "ticket.py flatten %s on %s" % (sym, today), "orders": [order]}
     write_json(a.orders, doc)
-    print("Flatten %s: %s (flat by %s New York)." % (sym, plain(order), flat_by))
+    print("Flatten %s: %s (flat by %s %s)." % (sym, plain(order), flat_by, MKT["clock"]))
     print("Wrote it to %s%s." % (a.orders, (" (it replaced %d earlier proposal%s)"
                                              % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
     if a.qty is None:
@@ -622,9 +818,13 @@ def cmd_flatten(a):
     print("  1. trader-risk: check.py. A sell that only closes what you hold is never blocked by the daily")
     print("     limits or the entry window.")
     print("  2. ticket.py show, then the user's yes for this one order.")
-    print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
-    print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
-    print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
+    if MARKET == "IN":
+        print("  3. Cancel the open stop-loss (SL) order for %s first (get_orders, then cancel_order), so it cannot" % sym)
+        print("     fill after this sell and leave you short. Then Kite's place_order: SELL, MIS, MARKET, the qty.")
+    else:
+        print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
+        print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
+        print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
     return 0
 
 
@@ -651,8 +851,9 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def clock(p):
-        p.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
-        p.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
+        p.add_argument("--now", help="pretend it is this market time, e.g. \"2026-10-19 10:15\"")
+        p.add_argument("--today", help="YYYY-MM-DD (default: today, market time)")
+        p.add_argument("--market", help="US or IN (default: \"market\" in the config, TRADER_MARKET, or US)")
 
     def common(p):
         p.add_argument("--orders", default="trader/orders.json")
@@ -687,8 +888,9 @@ def main(argv=None):
     p.add_argument("--side", required=True, choices=["buy", "sell"])
     p.add_argument("--qty", required=True)
     p.add_argument("--price", required=True)
-    p.add_argument("--date", help="YYYY-MM-DD (default: today in New York)")
+    p.add_argument("--date", help="YYYY-MM-DD (default: today, market time)")
     p.add_argument("--now")
+    p.add_argument("--market", help="US or IN")
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--state", default="trader/state/broker.json")
@@ -707,6 +909,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
+        return 1
+    try:
+        set_market(market_of(getattr(a, "market", None), getattr(a, "config", None)))
+    except ValueError as e:
+        print("ticket.py: %s" % e, file=sys.stderr)
         return 1
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,

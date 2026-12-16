@@ -154,6 +154,14 @@ it is after the 3:30 entry cutoff: it is an exit.
 - Free Yahoo prices are unofficial and can lag; the broker's price is the one that fills, and a
   stop can fill worse than its price in a fast market.
 
+## India (NSE / BSE)
+
+With `"market": "IN"`: the window and the calendar are the NSE's (IST, 9:15 to
+3:30, NSE holidays), NSE symbols such as M&M or BAJAJ-AUTO count as stocks,
+`*_inr` limits stand in for the `*_usd` keys, and the max loss at the stop
+includes the round-trip charges (see trader-budget). pdt_guard is a US rule and
+is switched off.
+
 ## What it never does
 
 It never places an order, never edits an order to make it pass, never

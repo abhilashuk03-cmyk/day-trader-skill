@@ -10,10 +10,11 @@ description: >-
   and logs each trade's max loss so trader-risk can hold the daily limit.
   Covers setting up Alpaca's official MCP server in Claude Desktop (paper by
   default, keys in env vars, never in chat), the Interactive Brokers
-  connector, and setting order tools to "Needs approval". Use when the user
-  says "place the order", "buy it", "execute", "send it to my broker",
-  "close my position", "flatten", "get me out", "connect Alpaca", "set up
-  paper trading", or after /trader-risk passes.
+  connector, and setting order tools to "Needs approval". India: Zerodha
+  Kite calls with "market": "IN". Use when the user says "place the order",
+  "buy it", "execute", "send it to my broker", "close my position",
+  "flatten", "get me out", "connect Alpaca", "set up paper trading", or
+  after /trader-risk passes.
 argument-hint: "[order number]"
 ---
 
@@ -134,6 +135,34 @@ user's IBKR account for their review and approval, and that Claude never
 submits orders directly to the market. So with IBKR the final yes happens in
 IBKR as well. Set `"broker": "ibkr"` in `trader/config.json`. Set its tools
 that draft orders to Needs approval too.
+
+## Setup C: Zerodha Kite (India)
+
+For NSE / BSE stocks set `"market": "IN"` and `"broker": "kite"`. Zerodha runs
+an official MCP server (github.com/zerodha/kite-mcp-server). In Claude Desktop:
+
+```json
+{"mcpServers": {"kite": {"command": "npx", "args": ["mcp-remote", "https://mcp.kite.trade/mcp"]}}}
+```
+
+Sign in when it asks; set its order tools (place_order, modify_order,
+cancel_order) to "Needs approval".
+
+Three differences from Alpaca, and the ticket says each one:
+
+1. **No paper account.** With `"paper": true` (the default) nothing goes to
+   Zerodha: after your yes, record a simulated fill with `ticket.py fill`.
+   Only `"paper": false` sends real orders, with real money.
+2. **No bracket order for stocks.** The ticket is two place_order calls: the
+   MIS entry now, then a SELL stop-loss (order_type SL, trigger at the stop,
+   limit 0.5 % under it) once the entry has filled. Your one yes covers both.
+3. **The target is an alert, not an order.** Two resting sells for the same
+   shares could both fill and leave you short. When trader-alerts rings at the
+   target (or at flat_by), cancel the stop-loss order, then `ticket.py flatten`,
+   trader-risk and your yes.
+
+Brokers square off MIS positions themselves around 3:12 to 3:25 PM for a fee;
+the plan's flat_by (15:10) gets you out first.
 
 ## Steps: the entry
 

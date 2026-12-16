@@ -125,6 +125,13 @@ and the trigger moves to 10:35 AM at 365.75 (the 10:30 bar, 7.98x).
   reset it.
 - Never call an entry early because a bar looks like it will close above.
 
+## India (NSE / BSE)
+
+With `"market": "IN"` the timer reads RELIANCE as RELIANCE.NS, the session is
+9:15 AM to 3:30 PM IST and the default window is no entries before 09:30 or
+after 14:45 (set "no_entries_before" / "no_entries_after" in the config). Prices
+print in rupees. The opening range is the 9:15, 9:20 and 9:25 bars.
+
 ## What it never does
 
 It never places an order, never sizes a position, never sets the stop (that

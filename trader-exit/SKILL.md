@@ -115,6 +115,16 @@ sizes it: a $50 max loss per trade buys floor(50 / 5.86) = 8 shares.
   prediction that the price gets there.
 - Long side only. v2 plans longs only.
 
+## India (NSE / BSE)
+
+With `"market": "IN"`, stops and targets are rounded to the NSE tick for that
+price, or the exchange rejects the order: 0.01 under Rs 250, 0.05 up to 1,000,
+0.10 up to 5,000, 0.50 up to 10,000, 1.00 up to 20,000 and 5.00 above (NSE,
+from April 15, 2025; it reviews each stock monthly). The stop rounds down; an
+R target rounds up so it stays at least that many R. flat_by defaults to 15:10
+IST: brokers square off intraday (MIS) positions themselves from about 3:12 to
+3:25 PM and charge for it.
+
 ## What it never does
 
 It never places an order, never sizes a position, never widens a stop to

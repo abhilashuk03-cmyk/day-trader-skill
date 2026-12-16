@@ -8,10 +8,12 @@ description: >-
   flag, reclaimed the 20-day average, oversold, oversold bounce) and an
   intraday opening-range breakout scan on 5-minute bars, then writes
   trader/watchlist.json for trader-news and trader-entry. Free Yahoo data,
-  bar by bar. Use when the user says "scan the market", "find me setups",
-  "what is breaking out", "opening range breakouts", "scan for bull flags",
-  "oversold stocks", "pre-market scan", "build my watchlist", "what should I
-  look at today", or at the start of a trading day before /trader-news.
+  bar by bar. Works on Indian stocks too (NSE list, Nifty indexes, IST
+  session) with "market": "IN". Use when the user says "scan the market",
+  "find me setups", "what is breaking out", "opening range breakouts", "scan
+  for bull flags", "oversold stocks", "pre-market scan", "build my
+  watchlist", "what should I look at today", or at the start of a trading
+  day before /trader-news.
 argument-hint: "[universe | daily | orb] [--at HH:MM]"
 ---
 
@@ -185,6 +187,31 @@ oversold bounce).
 - Say "matched a rule", never "a buy", "a winner" or "a good trade".
 - Never print a P&L, a return or a profit figure.
 - A hit is stale once the price has moved on. Re-run before acting on it.
+
+## India (NSE / BSE)
+
+With `"market": "IN"` in trader/config.json (or `--market IN`, or `TRADER_MARKET=IN`)
+the scanner works on Indian stocks:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scan.py" universe --market IN                    # every NSE stock in the EQ series
+python3 "${CLAUDE_SKILL_DIR}/scan.py" universe --market IN --index nifty500   # or nifty50, nifty100, nifty200 ...
+python3 "${CLAUDE_SKILL_DIR}/scan.py" daily --market IN
+python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --market IN --at 10:00              # India time (IST)
+```
+
+- The list comes from the NSE's EQUITY_L.csv (or a Nifty index list). Only the
+  EQ series is kept: BE, BZ and the other series are trade-for-trade, with no
+  intraday trading. If the NSE refuses the download, save the CSV from
+  nseindia.com in a browser and run `universe --offline FOLDER`.
+- Tickers stay as the NSE writes them (RELIANCE, M&M, BAJAJ-AUTO); Yahoo reads
+  them as RELIANCE.NS. Give RELIANCE.BO for the BSE quote.
+- The session is 9:15 AM to 3:30 PM IST (75 five-minute bars), so a 15-minute
+  opening range runs 9:15 to 9:30. Times are IST, one clock all year.
+- NSE holidays for 2026 are built in (NSE circular plus the 15 Jan closure);
+  check nseindia.com for 2027 until the list is added. Muhurat trading is not
+  modelled.
+- Liquidity floors default to Rs 50 and 200,000 shares (daily).
 
 ## What it never does
 

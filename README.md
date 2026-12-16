@@ -152,6 +152,47 @@ for the 60 days to October 19 2026, the 10:15 AM opening-range scan, Yahoo's
 TSLA headlines that morning, the House Clerk's 2026 index, real PTR text and
 real XBRL facts. They reproduce every number in the example above.
 
+## Indian stocks (NSE / BSE)
+
+Every skill also works on Indian stocks. Copy
+`trader-budget/config.example.in.json` to `trader/config.json` (it sets
+`"market": "IN"`), or add `--market IN` to any tool, or export
+`TRADER_MARKET=IN`. US stays the default.
+
+| | US (default) | India (`"market": "IN"`) |
+| --- | --- | --- |
+| Stock list | Nasdaq Trader's directories | NSE's EQUITY_L.csv (EQ series), or `--index nifty500` and the other Nifty lists |
+| Tickers | TSLA, BRK.B | RELIANCE, M&M, BAJAJ-AUTO (Yahoo: RELIANCE.NS; give RELIANCE.BO for the BSE) |
+| Session | 9:30 to 4:00 PM ET, 78 bars | 9:15 to 3:30 PM IST, 75 bars, one clock all year |
+| Holidays | NYSE 2026 and 2027 | NSE 2026 (check nseindia.com for 2027) |
+| Default window | entries 09:45 to 15:30, flat by 15:55 | entries 09:30 to 14:45, flat by 15:10 (brokers square off MIS from about 3:12 to 3:25 PM) |
+| Prices | cents | NSE tick sizes: 0.01 under Rs 250, then 0.05, 0.10, 0.50, 1.00, 5.00 |
+| Costs in the max loss | none | brokerage, STT, exchange, SEBI, stamp duty, GST (your broker's rates in `"charges"`) |
+| News | Yahoo headlines + SEC 8-Ks | Yahoo headlines + NSE corporate announcements |
+| Earnings | SEC XBRL company facts | NSE quarterly results (Ind AS XBRL), rupees crore |
+| Broker | Alpaca (paper) or IBKR | Zerodha Kite MCP: an MIS entry, then a stop-loss order; the target is an alert |
+| Pelosi Tracker | yes | US only |
+
+The same walk-through for an Indian stock (the tests replay it offline on
+`tests/fixtures/india`, a synthetic RELIANCE session, not real prices):
+
+```bash
+python3 trader-scanner/scan.py universe --market IN --index nifty500
+python3 trader-scanner/scan.py orb --market IN --at 10:15
+python3 trader-entry/entry.py check RELIANCE --market IN --write
+python3 trader-exit/exit.py plan --market IN --target 1R --write        # stop on the NSE tick, flat by 15:10
+python3 trader-timemachine/timemachine.py run --market IN --until 15:10
+python3 trader-budget/size.py --market IN --write                       # charges counted in the max loss
+python3 trader-risk/check.py --market IN
+python3 trader-broker/ticket.py show --market IN                        # Kite place_order calls
+```
+
+Two things differ at the broker. Kite has no paper account, so with
+`"paper": true` nothing goes to Zerodha and you record simulated fills. And
+Kite has no bracket order for stocks, so the stop-loss order goes in after the
+entry fills and the target is an alert: when it rings, cancel the stop-loss,
+then flatten. Never leave two sells resting for the same shares.
+
 ## Fine print
 
 **Not financial advice.** This is software that reads public data and does
@@ -189,6 +230,14 @@ on June 4, 2026 (Regulatory Notice 26-10), and brokers may phase the change
 in until October 20, 2027, so yours may still apply the old rule. If it does,
 set `"pdt_guard": true` and `/trader-risk` counts your day trades.
 
+**India.** A SEBI study of FY 2022-23 found that 7 in 10 individual intraday
+traders in the equity cash segment lost money, before counting their time.
+Charges are a real part of that: on a small move they can take a large share
+of the gain, which is why the sizer shows them. SEBI also has rules for retail
+algorithmic trading through broker APIs; check what your broker allows before
+you let any tool send orders. The NSE website limits scripts and its data
+terms apply to what you download.
+
 **Congress's trades are public, not inside information.** Members must disclose
 trades over $1,000 within 45 days (the STOCK Act). The Pelosi skill reads those
 public filings the minute they post.
@@ -205,12 +254,13 @@ trader-entry/       SKILL.md, entry.py
 trader-exit/        SKILL.md, exit.py
 trader-timemachine/ SKILL.md, timemachine.py
 trader-risk/        SKILL.md, check.py
-trader-budget/      SKILL.md, size.py, config.example.json, targets.example.json
+trader-budget/      SKILL.md, size.py, config.example.json, config.example.in.json,
+                    targets.example.json
 trader-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json
 trader-alerts/      SKILL.md, alerts.py, alerts.example.json
 trader-analyst/     SKILL.md, facts.py, metrics.example.json
 trader-pelosi/      SKILL.md, ptr.py
-tests/              unittest suite + offline fixtures
+tests/              unittest suite + offline fixtures (tests/fixtures/india: synthetic NSE data)
 ```
 
 MIT. Made by [Jake Schincariol](https://opusjake.ai).

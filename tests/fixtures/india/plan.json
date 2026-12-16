@@ -1,0 +1,28 @@
+{
+  "created_by": "trader-exit",
+  "symbol": "RELIANCE",
+  "side": "buy",
+  "date": "2026-12-15",
+  "setup": "orb",
+  "entry": 1303.32,
+  "entry_time": "9:35 AM",
+  "entry_bar": 3,
+  "interval": "5m",
+  "opening_range": {
+    "high": 1302.3,
+    "low": 1297.73,
+    "minutes": 15
+  },
+  "stop": 1300.0,
+  "stop_rule": "or_mid",
+  "stop_label": "opening-range midpoint",
+  "target": 1306.7,
+  "target_r": 1.0,
+  "target_label": "1R (one times the risk)",
+  "risk_per_share": 3.32,
+  "reward_risk": 1.02,
+  "flat_by": "15:10",
+  "stop_detail": "(Rs 1,302.30 + Rs 1,297.73) / 2 = Rs 1300.015, rounded down to the 0.10 tick",
+  "created_at": "2026-12-15T04:06:00Z",
+  "note": "A stop is a plan, not a guarantee: a gap or a fast market can fill past it."
+}
