@@ -143,6 +143,14 @@ watched; with `add --opening-bell`, the bell rings at 9:30.
 - Never present a quote as live. Free quotes are delayed and unofficial.
 - Confirm every new rule back to the user: ticker, type, level, day.
 
+## India (NSE / BSE)
+
+With `"market": "IN"` the clock is the NSE's (IST, 9:15 AM to 3:30 PM, NSE
+holidays), quotes come from Yahoo as RELIANCE.NS (Stooq is US only here), and
+`add --from-plan` makes the flat-by alert at 15:10. On Kite only the
+stop-loss sits at the broker: the target alert is your cue to cancel it and
+sell (trader-broker flatten).
+
 ## What it never does
 
 It never places, cancels or changes an order, never claims a quote is

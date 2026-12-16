@@ -473,11 +473,22 @@ def _fetch_and_read(doc_id, year, pdf_dir, filed=None):
     return path, report
 
 
+def _config_market(path="trader/config.json"):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return str(json.load(fh).get("market") or "US").strip().upper()
+    except (OSError, ValueError, AttributeError):
+        return "US"
+
+
 def main(argv=None):
     args = _parser().parse_args(argv)
     if not args.cmd:
         _parser().print_help()
         return 2
+    if os.environ.get("TRADER_MARKET", "").strip().upper() in ("IN", "INDIA") or _config_market() == "IN":
+        print("ptr: note: these are US Congress disclosures of US stocks. Your market is set to IN, so the "
+              "tickers here do not trade on the NSE.", file=sys.stderr)
     try:
         return _run(args)
     except (PtrError, OSError) as exc:

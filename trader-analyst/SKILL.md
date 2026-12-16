@@ -107,6 +107,22 @@ earlier, diluted EPS $2.02 (+28.7%). For Coca-Cola the tool noted that SEC's
 facts stopped at 2026-04-03 while the 10-Q for 2026-07-03 was already filed,
 so the summary read that 10-Q directly.
 
+## India (NSE / BSE)
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/facts.py" RELIANCE TCS --market IN
+python3 "${CLAUDE_SKILL_DIR}/facts.py" HDFCBANK --market IN --standalone --quarters 8
+```
+
+With `"market": "IN"` the numbers come from the NSE: its list of quarterly
+results for the symbol, then each quarter's XBRL file (Ind AS). It reads
+revenue from operations, net profit (attributable to the owners when the
+filing has it) and diluted EPS for the three months only, never the
+year-to-date or segment figures, and shows them in rupees crore with growth
+against the same quarter a year earlier (give --quarters 5 or more).
+Consolidated results are used when the company files them. Banks and insurers
+use other line items, so some numbers can be blank for them.
+
 ## What it never does
 
 - Never says a stock is cheap, expensive, a buy or a sell. It reports what

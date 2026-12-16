@@ -89,6 +89,14 @@ in and out before the close. No new 8-K." At 10:52 the price line reads
 `TSLA 366.48 +3.31% vs yesterday's close 354.72 at 10:52 ET  MOVING`. When a
 ticker has no news, say so rather than padding the brief.
 
+## India (NSE / BSE)
+
+With `"market": "IN"` the filings are the NSE's corporate announcements
+(results, board meetings, resignations, deals, ratings) instead of SEC 8-Ks,
+and Yahoo's headlines are read for RELIANCE.NS. No User-Agent is needed. The
+NSE site hands its API only to visitors with its cookies and sometimes refuses
+scripts; the tool says so and still shows the headlines. Times print in IST.
+
 ## What it never does
 
 - Never invents or embellishes a story, a quote or a number.

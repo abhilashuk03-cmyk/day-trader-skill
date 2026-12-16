@@ -57,6 +57,9 @@ What blocks an entry (on top):
 Exit code 0 when every order passes, 1 when any order is blocked.
 The verdicts go to trader/state/risk.json with a fingerprint of each order,
 so trader-broker only shows an order as ready if THIS exact order passed today.
+
+India: --market IN checks the NSE window and holidays in IST, NSE symbols, *_inr limits
+and counts the round-trip charges in the max loss.
 """
 
 import argparse
@@ -85,6 +88,7 @@ TYPES = {"market", "limit", "stop", "stop_limit", "trailing_stop"}
 TIFS = {"day", "gtc", "opg", "cls", "ioc", "fok"}
 OCC = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 TICKER = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
+NSE_TICKER = re.compile(r"^[A-Z0-9][A-Z0-9&\-]{0,19}(\.(NS|BO))?$")
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 CENT = 0.005
 FRESH_MINUTES = 15
@@ -147,11 +151,104 @@ def eastern_offset(utc):
     return -4 if start <= naive < end else -5
 
 
-def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
+# ---------------------------------------------------------------- market: US (NYSE) or IN (NSE)
+# The same block sits in every tool that keeps time. Pick the market with "market": "IN"
+# in trader/config.json, the TRADER_MARKET environment variable, or --market IN.
+# US is the default. India has one clock all year (UTC+5:30, no daylight time).
+
+NSE_HOLIDAYS = {  # equity segment: NSE circular NSE/FAOP/71777 plus the 15 Jan 2026 closure (read 2026-12-16)
+    "2026-01-15": "Municipal Corporation Election in Maharashtra",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali-Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+}
+NSE_SPECIAL_SESSIONS = {  # weekend days the NSE opened for a full session
+    "2026-02-01": "Union Budget (Sunday session)",
+}
+MARKETS = {
+    "US": {"code": "US", "exchange": "NYSE", "tz": "ET", "place": "New York", "clock": "New York", "open": datetime.time(9, 30),
+           "close": datetime.time(16, 0), "early": datetime.time(13, 0), "holidays": NYSE_HOLIDAYS,
+           "early_close": NYSE_EARLY_CLOSE, "special": {}, "years": (2026, 2027), "cur": "$",
+           "calendar": "nyse.com", "defaults": {"no_entries_before": "09:45", "no_entries_after": "15:30",
+                                                "flat_by": "15:55"}},
+    "IN": {"code": "IN", "exchange": "NSE", "tz": "IST", "place": "India", "clock": "IST", "open": datetime.time(9, 15),
+           "close": datetime.time(15, 30), "early": None, "holidays": NSE_HOLIDAYS, "early_close": {},
+           "special": NSE_SPECIAL_SESSIONS, "years": (2026,), "cur": "Rs ",
+           "calendar": "nseindia.com (Holidays)", "defaults": {"no_entries_before": "09:30",
+                                                                "no_entries_after": "14:45", "flat_by": "15:10"}},
+}
+MARKET = "US"
+MKT = MARKETS["US"]
+HOLIDAYS = NYSE_HOLIDAYS
+EARLY_CLOSES = NYSE_EARLY_CLOSE
+CUR = "$"
 
 
-def eastern_to_utc(local):
+def set_market(code):
+    """Switch every clock, calendar and money label in this tool to one market."""
+    global MARKET, MKT, OPEN, CLOSE, EARLY, HOLIDAYS, EARLY_CLOSES, CALENDAR_YEARS, CUR
+    code = str(code or "US").strip().upper()
+    if code in ("INDIA", "NSE", "BSE"):
+        code = "IN"
+    if code in ("USA", "NYSE", "NASDAQ"):
+        code = "US"
+    if code not in MARKETS:
+        raise ValueError("market is US or IN, not %r" % code)
+    MARKET, MKT = code, MARKETS[code]
+    OPEN, CLOSE = MKT["open"], MKT["close"]
+    EARLY = MKT["early"] or MKT["close"]
+    HOLIDAYS, EARLY_CLOSES = MKT["holidays"], MKT["early_close"]
+    CALENDAR_YEARS, CUR = MKT["years"], MKT["cur"]
+    return code
+
+
+def market_of(flag=None, config_path="trader/config.json"):
+    """--market, then TRADER_MARKET, then "market" in trader/config.json, then US."""
+    if flag:
+        return flag
+    if os.environ.get("TRADER_MARKET"):
+        return os.environ["TRADER_MARKET"]
+    try:
+        with open(config_path or "trader/config.json", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        if isinstance(doc, dict) and doc.get("market"):
+            return doc["market"]
+    except (OSError, ValueError):
+        pass
+    return "US"
+
+
+def C(text):
+    """A message with $ for money, in the market's currency (Rs for India)."""
+    return text if CUR == "$" else text.replace("$", CUR)
+
+
+def local_offset(utc):
+    """Hours from UTC for the market's clock: India +5.5 all year, New York -4 or -5."""
+    return 5.5 if MARKET == "IN" else eastern_offset(utc)
+
+
+def to_local(utc):
+    """naive UTC -> naive market time (New York or India). Never uses the machine's time zone."""
+    return utc.replace(tzinfo=None) + datetime.timedelta(hours=local_offset(utc))
+
+
+def local_to_utc(local):
+    """naive market time -> naive UTC."""
+    if MARKET == "IN":
+        return local - datetime.timedelta(hours=5, minutes=30)
     for off in (-4, -5):
         utc = local - datetime.timedelta(hours=off)
         if eastern_offset(utc) == off:
@@ -159,17 +256,35 @@ def eastern_to_utc(local):
     return local + datetime.timedelta(hours=5)
 
 
+def is_session_day(d):
+    """(is_trading_day, reason) for the market's calendar."""
+    iso_d = d.isoformat()
+    if iso_d in MKT["special"]:
+        return True, ""
+    if d.weekday() >= 5:
+        return False, "weekend"
+    name = HOLIDAYS.get(iso_d)
+    if name:
+        return False, "%s holiday: %s" % (MKT["exchange"], name)
+    return True, ""
+
+
+# the old names, kept so earlier scripts and tests keep working
+to_eastern = to_local
+eastern_to_utc = local_to_utc
+
+
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
+    """ISO time -> naive UTC. A time without an offset is market time (New York or India)."""
     if not text:
         return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
     t = text.strip().replace("Z", "+00:00")
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
+        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (%s) or ...Z (UTC)" % MKT["place"])
     if dt.tzinfo is None:
-        return eastern_to_utc(dt)
+        return local_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
@@ -186,13 +301,8 @@ def parse_utc(text):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NYSE holiday: " + name
-    return True, ""
+    """(is_trading_day, reason). Weekends and the market's holiday list."""
+    return is_session_day(d)
 
 
 def hhmm(value, key):
@@ -201,7 +311,7 @@ def hhmm(value, key):
         return None
     m = HHMM.match(str(value).strip())
     if not m:
-        raise RiskError("%s must be a New York time like \"09:45\", got %r" % (key, value))
+        raise RiskError("%s must be a market time like \"09:45\", got %r" % (key, value))
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
@@ -211,7 +321,7 @@ def _shift(t, hours):
 
 
 def window_check(now_et, c):
-    """Reasons an entry cannot be placed now (New York time). Empty when the window is off."""
+    """Reasons an entry cannot be placed now (market time). Empty when the window is off."""
     before = hhmm(c.get("no_entries_before"), "no_entries_before")
     after = hhmm(c.get("no_entries_after"), "no_entries_after")
     if before is None and after is None:
@@ -219,31 +329,32 @@ def window_check(now_et, c):
     warns = []
     d, t = now_et.date(), now_et.time().replace(second=0, microsecond=0)
     if d.year not in CALENDAR_YEARS:
-        warns.append("the holiday list covers %s only: check nyse.com for %s"
-                     % (" and ".join(map(str, CALENDAR_YEARS)), d.isoformat()))
+        warns.append("the holiday list covers %s only: check %s for %s"
+                     % (" and ".join(map(str, CALENDAR_YEARS)), MKT["calendar"], d.isoformat()))
     ok, why = trading_day(d)
     stamp = now_et.strftime("%a %Y-%m-%d %H:%M")
     if not ok:
-        return ["window: the market is closed today (%s, %s New York)" % (why, stamp)], warns
-    close = EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE
+        return ["window: the market is closed today (%s, %s %s)" % (why, stamp, MKT["clock"])], warns
+    early = d.isoformat() in EARLY_CLOSES
+    close = EARLY if early else CLOSE
     if t < OPEN or now_et.time() >= close:
-        return ["window: the market is closed (%s New York; the session is %s to %s)"
-                % (stamp, OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
-    if close == EARLY and after is not None:
+        return ["window: the market is closed (%s %s; the session is %s to %s)"
+                % (stamp, MKT["clock"], OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
+    if early and after is not None:
         after = _shift(after, 3)
         warns.append("early close at 1:00 p.m. today (%s): no new entries after %s"
-                     % (NYSE_EARLY_CLOSE[d.isoformat()], after.strftime("%H:%M")))
+                     % (EARLY_CLOSES[d.isoformat()], after.strftime("%H:%M")))
     if before is not None and t < before:
-        return ["window: no new entries before %s New York (it is %s)" % (before.strftime("%H:%M"),
-                                                                          t.strftime("%H:%M"))], warns
+        return ["window: no new entries before %s %s (it is %s)" % (before.strftime("%H:%M"), MKT["clock"],
+                                                                    t.strftime("%H:%M"))], warns
     if after is not None and t > after:
-        return ["window: no new entries after %s New York (it is %s)" % (after.strftime("%H:%M"),
-                                                                         t.strftime("%H:%M"))], warns
+        return ["window: no new entries after %s %s (it is %s)" % (after.strftime("%H:%M"), MKT["clock"],
+                                                                   t.strftime("%H:%M"))], warns
     return [], warns
 
 
 def business_days(today, n=5):
-    """The last n NYSE trading days up to and including today, newest first."""
+    """The last n trading days up to and including today, newest first."""
     out, d = [], today
     for _ in range(40):
         if trading_day(d)[0]:
@@ -251,6 +362,48 @@ def business_days(today, n=5):
             if len(out) == n:
                 break
         d -= datetime.timedelta(days=1)
+    return out
+
+
+# ---------------------------------------------------------------- India: the cost of one intraday round trip
+# Equity intraday (MIS) on the NSE, as a percent of the trade value unless noted.
+# Defaults from Zerodha's charges page (read 2026-12-16); brokers differ, so put
+# yours in trader/config.json as "charges": {"brokerage_pct": 0.03, ...}.
+IN_CHARGES = {
+    "brokerage_pct": 0.03,      # per executed order ...
+    "brokerage_max": 20.0,      # ... or Rs 20, whichever is lower
+    "stt_sell_pct": 0.025,      # securities transaction tax, sell side only
+    "exchange_pct": 0.00307,    # NSE transaction charge, both sides
+    "sebi_pct": 0.0001,         # SEBI fee, Rs 10 a crore, both sides
+    "stamp_buy_pct": 0.003,     # stamp duty, buy side only
+    "gst_pct": 18.0,            # on brokerage + exchange + SEBI
+}
+
+
+def round_trip_charges(qty, buy_price, sell_price, cfg=None):
+    """Rupees one intraday round trip costs (buy qty at buy_price, sell at sell_price): brokerage,
+    STT, exchange, SEBI, stamp duty and GST. 0 outside India or with "include_charges": false."""
+    cfg = cfg or {}
+    if MARKET != "IN" or cfg.get("include_charges", True) is False or not qty:
+        return 0.0
+    r = dict(IN_CHARGES)
+    r.update({k: float(v) for k, v in (cfg.get("charges") or {}).items() if k in IN_CHARGES})
+    buy, sell = float(qty) * float(buy_price), float(qty) * float(sell_price)
+    brokerage = sum(min(v * r["brokerage_pct"] / 100.0, r["brokerage_max"]) for v in (buy, sell))
+    exchange = (buy + sell) * r["exchange_pct"] / 100.0
+    sebi = (buy + sell) * r["sebi_pct"] / 100.0
+    total = (brokerage + exchange + sebi) * (1 + r["gst_pct"] / 100.0)
+    total += sell * r["stt_sell_pct"] / 100.0 + buy * r["stamp_buy_pct"] / 100.0
+    return round(total, 2)
+
+
+def in_rupees(cfg):
+    """India: the *_inr limits ("max_loss_per_trade_inr": 500) stand in for the *_usd keys.
+    Either way the amounts are in the market's own currency."""
+    out = dict(cfg)
+    for k, v in cfg.items():
+        if k.endswith("_inr"):
+            out[k[:-4] + "_usd"] = v
     return out
 
 
@@ -283,7 +436,7 @@ def _f(x):
 
 
 def money(x):
-    return "$" + "{:,.2f}".format(float(x)).replace(".00", "")
+    return CUR + "{:,.2f}".format(float(x)).replace(".00", "")
 
 
 def _cent(x):
@@ -373,13 +526,13 @@ def day_trades(state, today):
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
-    now          naive UTC (default: the real clock); its New York date is "today"
+    now          naive UTC (default: the real clock); its market date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
-    c = dict(DEFAULTS)
-    c.update(cfg or {})
+    c = dict(DEFAULTS, **{k: v for k, v in MKT["defaults"].items() if k in DEFAULTS})
+    c.update(in_rupees(cfg or {}))
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
-    now_et = to_eastern(now_utc)
+    now_et = to_local(now_utc)
     today = today or now_et.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
@@ -396,6 +549,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             loss_today += ml
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
+    if MARKET == "IN" and c.get("pdt_guard"):
+        top_warn.append("pdt_guard is a US rule: it is off for Indian stocks")
+        c["pdt_guard"] = False
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
     seen = set()
     results = []
@@ -479,9 +635,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                "(\"allow_options\": false)" % sym)
             else:
                 warns.append("option order: options can lose 100%% of what you pay")
-        elif sym and ("/" in sym or not TICKER.match(sym)):
-            reasons.append("asset: %s does not look like a US stock or ETF ticker; "
-                           "this pack trades stocks and ETFs only" % sym)
+        elif sym and ("/" in sym or not (NSE_TICKER if MARKET == "IN" else TICKER).match(sym)):
+            reasons.append("asset: %s does not look like a%s stock or ETF ticker; "
+                           "this pack trades stocks and ETFs only" % (sym, "n NSE" if MARKET == "IN" else " US"))
 
         # the reference price: what one share costs to get in
         plan_entry = _f(plan.get("entry"))
@@ -595,10 +751,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_c / 100.0
                     shares = q if q is not None else ((value or 0) / ref)
                     max_loss = round(shares * risk_ps, 2)
+                    fees = round_trip_charges(shares, ref, stop, c)
                     cap = _f(c.get("max_loss_per_trade_usd"))
+                    if fees:
+                        info.append("charges: about %s for the round trip at the stop (brokerage, STT, "
+                                    "exchange, SEBI, stamp duty, GST), counted in the max loss" % money(fees))
+                        max_loss = round(max_loss + fees, 2)
                     if cap and max_loss > cap + CENT:
-                        later.append("loss: %s shares x %s risk a share = %s at the stop, over your %s max loss "
-                                     "per trade" % (_num(shares), _p(risk_ps), money(max_loss), money(cap)))
+                        later.append("loss: %s shares x %s risk a share%s = %s at the stop, over your %s max loss "
+                                     "per trade" % (_num(shares), _p(risk_ps),
+                                                    (" + %s charges" % money(fees)) if fees else "",
+                                                    money(max_loss), money(cap)))
                     min_rr = _f(c.get("min_reward_risk"))
                     if target:
                         if (long and target <= ref + CENT) or (not long and target >= ref - CENT):
@@ -693,7 +856,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
 
     return {
         "date": today,
-        "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
+        "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),   # market time; the key name is kept for v2 readers
+        "market": MARKET,
         "paper": bool(c.get("paper", True)),
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
@@ -731,7 +895,7 @@ def report(res):
         for x in r["warnings"]:
             lines.append("        ~ " + x)
     lines.append("")
-    lines.append("%d passed, %d blocked at %s New York. Cash after the passed orders: %s (%s account)."
+    lines.append(("%d passed, %d blocked at %s " + MKT["clock"] + ". Cash after the passed orders: %s (%s account).")
                  % (res["pass"], res["block"], res["now_new_york"], money(res["cash_after"]),
                     "paper" if res["paper"] else "LIVE"))
     if res["block"]:
@@ -773,12 +937,18 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
-    ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
-    ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
+    ap.add_argument("--now", help="pretend it is this market time, e.g. \"2026-10-19 10:15\"")
+    ap.add_argument("--today", help="YYYY-MM-DD (default: today, market time)")
+    ap.add_argument("--market", help="US or IN (default: \"market\" in the config, TRADER_MARKET, or US)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    try:
+        set_market(market_of(a.market, a.config))
+    except ValueError as e:
+        print("check.py: %s" % e, file=sys.stderr)
+        return 1
     try:
         now = parse_now(a.now)
         if a.today and not re.match(r"^\d{4}-\d{2}-\d{2}$", a.today):

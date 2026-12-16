@@ -37,18 +37,24 @@ company_tickers.json, companyfacts-CIK##########.json,
 submissions-CIK##########.json and <accession>/index.json from DIR.
 
 Numbers only: this tool never says whether a stock is a buy.
+
+India: --market IN reads the NSE's quarterly results list and each quarter's Ind AS XBRL
+(offline: nse-results-<SYMBOL>.json and the XBRL files), in rupees crore.
 """
 
 import argparse
 import datetime as _dt
 import gzip
+import http.cookiejar
 import json
 import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK%s.json"
@@ -467,6 +473,254 @@ def ticker_ciks(fetcher):
     return out
 
 
+# ---------------------------------------------------------------- India: NSE results and their XBRL
+# With "market": "IN" (trader/config.json, TRADER_MARKET or --market IN) the numbers come
+# from the NSE instead: its list of financial-results filings for the symbol, then each
+# quarter's XBRL file (Ind AS, the in-bse-fin taxonomy). Rupees in crores (1 crore = 10 million).
+
+NSE_HOME = "https://www.nseindia.in/companies-listing/corporate-filings-financial-results"
+NSE_RESULTS = "https://www.nseindia.in/api/corporates-financial-results?index=equities&symbol=%s&period=Quarterly"
+XBRL_PICK = {   # first element name the filing uses wins
+    "revenue": ("RevenueFromOperations", "InterestEarned", "Income"),
+    "total_income": ("Income",),
+    "net_income": ("ProfitOrLossAttributableToOwnersOfParent", "ProfitLossForPeriod",
+                   "ProfitLossForThePeriod", "NetProfitLossForThePeriod"),
+    "eps_diluted": ("DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+                    "DilutedEarningsLossPerShareFromContinuingOperations",
+                    "DilutedEarningsPerShareAfterExtraordinaryItems"),
+    "eps_basic": ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+                  "BasicEarningsLossPerShareFromContinuingOperations",
+                  "BasicEarningsPerShareAfterExtraordinaryItems"),
+}
+
+
+class NseFetcher(object):
+    """The NSE API answers only with the cookies its own pages hand out: one page
+    visit first, then the API calls on the same cookie jar. Archive files (the XBRL)
+    need no cookies."""
+
+    def __init__(self, offline=None, pause=0.6):
+        self.offline = offline
+        self.pause = pause
+        self._opener = None
+
+    def get(self, url, name):
+        if self.offline:
+            path = os.path.join(self.offline, name)
+            if not os.path.isfile(path):
+                raise FactsError("offline: no file %s" % path)
+            with open(path, "rb") as fh:
+                return fh.read()
+        if self._opener is None:
+            self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+            self._opener.addheaders = [
+                ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+                ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.5"), ("Referer", NSE_HOME)]
+            try:
+                self._opener.open(NSE_HOME, timeout=30).read()
+            except (urllib.error.URLError, OSError) as exc:
+                raise FactsError("could not reach the NSE website: %s" % getattr(exc, "reason", exc))
+        time.sleep(self.pause)
+        try:
+            with self._opener.open(url, timeout=60) as resp:
+                data = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    data = gzip.decompress(data)
+                return data
+        except urllib.error.HTTPError as exc:
+            raise FactsError("HTTP %s from %s (the NSE limits scripts; wait a minute)" % (exc.code, url.split("/")[2]))
+        except (urllib.error.URLError, OSError) as exc:
+            raise FactsError("could not reach %s: %s" % (url.split("/")[2], getattr(exc, "reason", exc)))
+
+
+def _nse_date(s):
+    try:
+        return _dt.datetime.strptime(str(s).strip(), "%d-%b-%Y").date()
+    except ValueError:
+        return None
+
+
+def pick_filings(rows, quarters=6, consolidated=True):
+    """NSE results list -> one filing per quarter end, newest first. Consolidated
+    results when the company files them (else standalone); the latest filing wins."""
+    best = {}
+    for r in rows if isinstance(rows, list) else []:
+        end = _nse_date(r.get("toDate"))
+        start = _nse_date(r.get("fromDate"))
+        if not end or not start or not r.get("xbrl") or not 80 <= (end - start).days <= 100:
+            continue
+        cons = str(r.get("consolidated") or "").lower().startswith("consolidated")
+        rank = (cons == consolidated, _nse_stamp(str(r.get("broadCastDate") or r.get("filingDate") or "")))
+        if end not in best or rank > best[end][0]:
+            best[end] = (rank, r)
+    return [best[e][1] for e in sorted(best, reverse=True)][:quarters]
+
+
+def _nse_stamp(s):
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M"):
+        try:
+            return _dt.datetime.strptime(s.strip(), fmt)
+        except ValueError:
+            continue
+    return _dt.datetime(1900, 1, 1)
+
+
+def parse_xbrl(data, end=None):
+    """One Ind AS XBRL instance -> {revenue, net_income, eps_diluted, ...} for its quarter.
+    It reads the facts whose context covers about three months (80 to 100 days, ending
+    at `end` when given) and has no segment or axis member (the whole company)."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise FactsError("the XBRL file is not valid XML: %s" % exc)
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    quarter_ctx = {}
+    for ctx in root:
+        if local(ctx.tag) != "context":
+            continue
+        if any(local(e.tag) in ("explicitMember", "typedMember", "segment") for e in ctx.iter()):
+            continue
+        dates = {local(e.tag): (e.text or "").strip() for e in ctx.iter()
+                 if local(e.tag) in ("startDate", "endDate")}
+        try:
+            a = _dt.date.fromisoformat(dates.get("startDate", ""))
+            b = _dt.date.fromisoformat(dates.get("endDate", ""))
+        except ValueError:
+            continue
+        if 80 <= (b - a).days <= 100 and (end is None or b == end):
+            quarter_ctx[ctx.get("id")] = b
+    values = {}
+    for el in root:
+        ref = el.get("contextRef")
+        if ref not in quarter_ctx:
+            continue
+        try:
+            values.setdefault(local(el.tag), float((el.text or "").strip()))
+        except ValueError:
+            continue
+    out = {"end": (sorted(quarter_ctx.values())[-1].isoformat() if quarter_ctx else None)}
+    for key, names in XBRL_PICK.items():
+        out[key] = next((values[n] for n in names if n in values), None)
+        out[key + "_concept"] = next((n for n in names if n in values), None)
+    return out
+
+
+def analyse_in(filings, xbrls):
+    """filings (newest first) + their parsed XBRL -> rows with margins and growth."""
+    rows = []
+    by_end = {}
+    for f, x in zip(filings, xbrls):
+        end = _nse_date(f.get("toDate"))
+        row = {"end": end.isoformat() if end else x.get("end"), "fiscal": str(f.get("relatingTo") or ""),
+               "basis": "consolidated" if str(f.get("consolidated") or "").lower().startswith("consolidated")
+               else "standalone", "audited": f.get("audited"), "filed": f.get("broadCastDate"),
+               "revenue": x.get("revenue"), "net_income": x.get("net_income"),
+               "eps_diluted": x.get("eps_diluted"), "xbrl": f.get("xbrl")}
+        row["net_margin"] = margin(row["net_income"], row["revenue"])
+        rows.append(row)
+        if end:
+            by_end[end] = row
+    for row in rows:
+        end = _dt.date.fromisoformat(row["end"]) if row["end"] else None
+        prev = None
+        if end:
+            for e, r in by_end.items():
+                if abs((end - e).days - 365) <= 10:
+                    prev = r
+        for k in ("revenue", "net_income", "eps_diluted"):
+            row[k + "_yoy"] = pct(row[k], prev[k]) if prev else None
+    ttm = {}
+    if len(rows) >= 4:
+        for k in ("revenue", "net_income", "eps_diluted"):
+            vals = [r[k] for r in rows[:4]]
+            ttm[k] = sum(vals) if all(v is not None for v in vals) else None
+    return {"rows": rows, "ttm": ttm}
+
+
+def _cr(v):
+    return "-" if v is None else "{:,.0f}".format(v / 1e7)
+
+
+def render_in(ticker, name, res):
+    rows = res["rows"]
+    basis = rows[0]["basis"] if rows else ""
+    out = ["%s (%s, NSE). Rs crore except EPS, %s results. Source: NSE filings (XBRL)." % (
+        name or ticker, ticker, basis), ""]
+    out.append("%-11s %-15s %12s %8s %7s %12s %8s %8s" % (
+        "quarter end", "period", "revenue", "rev yoy", "net", "net profit", "EPS dil", "EPS yoy"))
+    for r in rows:
+        out.append("%-11s %-15s %12s %8s %7s %12s %8s %8s" % (
+            r["end"], r["fiscal"][:15], _cr(r["revenue"]), _p(r["revenue_yoy"]), _pm(r["net_margin"]),
+            _cr(r["net_income"]), "-" if r["eps_diluted"] is None else "%.2f" % r["eps_diluted"],
+            _p(r["eps_diluted_yoy"])))
+    t = res["ttm"]
+    if t:
+        out.append("")
+        out.append("Last 4 quarters: revenue Rs %s crore, net profit Rs %s crore, diluted EPS %s." % (
+            _cr(t.get("revenue")), _cr(t.get("net_income")),
+            "Rs %.2f" % t["eps_diluted"] if t.get("eps_diluted") is not None else "-"))
+    if rows:
+        cur = rows[0]
+        out.append("")
+        out.append("What changed:")
+        if cur["revenue_yoy"] is not None:
+            out.append("  - Revenue %s against the same quarter a year earlier." % _p(cur["revenue_yoy"]))
+        if cur["net_income_yoy"] is not None:
+            out.append("  - Net profit %s against a year earlier." % _p(cur["net_income_yoy"]))
+        if cur["net_margin"] is not None and len(rows) > 1 and rows[1]["net_margin"] is not None:
+            out.append("  - Net margin %s, from %s the quarter before." % (_pm(cur["net_margin"]),
+                                                                          _pm(rows[1]["net_margin"])))
+        if cur["revenue_yoy"] is None and cur["net_income_yoy"] is None:
+            out.append("  - No quarter a year earlier in the data: use --quarters 5 or more for growth.")
+        out.append("Latest filing: %s, filed %s  %s" % (cur["fiscal"], cur["filed"], cur["xbrl"]))
+    out.append("Banks and insurers file a different layout: some numbers can be blank for them.")
+    return "\n".join(out) + "\n"
+
+
+def main_in(args):
+    """India: python3 facts.py RELIANCE TCS --market IN."""
+    nse = NseFetcher(offline=args.offline)
+    results, rows_out, failed = [], [], 0
+    for t in args.tickers:
+        sym = t.strip().upper()
+        sym = sym[:-3] if sym.endswith((".NS", ".BO")) else sym
+        try:
+            listing = json.loads(nse.get(NSE_RESULTS % urllib.parse.quote(sym, safe=""),
+                                         "nse-results-%s.json" % sym).decode("utf-8"))
+            if isinstance(listing, dict):
+                listing = listing.get("data") or []
+            filings = pick_filings(listing, args.quarters, not args.standalone)
+            if not filings:
+                raise FactsError("no quarterly results with XBRL on the NSE for %s" % sym)
+            xb = []
+            for f in filings:
+                name = f["xbrl"].rsplit("/", 1)[-1]
+                xb.append(parse_xbrl(nse.get(f["xbrl"], name), _nse_date(f.get("toDate"))))
+            res = analyse_in(filings, xb)
+        except (FactsError, ValueError) as exc:
+            print("facts: %s: %s" % (sym, exc), file=sys.stderr)
+            failed += 1
+            continue
+        company = filings[0].get("companyName")
+        results.append({"ticker": sym, "name": company, "market": "IN", "result": res})
+        cur, t4 = res["rows"][0], res["ttm"]
+        rows_out.append({"ticker": sym, "name": company, "period_end": cur["end"], "currency": "INR",
+                         "revenue_ttm": t4.get("revenue"), "net_income_ttm": t4.get("net_income"),
+                         "eps_ttm": t4.get("eps_diluted"), "revenue_growth_yoy": cur["revenue_yoy"],
+                         "eps_growth_yoy": cur["eps_diluted_yoy"], "net_income_growth_yoy": cur["net_income_yoy"],
+                         "net_margin": cur["net_margin"], "source": "NSE financial results (XBRL)"})
+        if not args.json:
+            sys.stdout.write(render_in(sym, company, res))
+            sys.stdout.write("\n")
+    if args.json:
+        print(json.dumps(results, indent=2))
+    return results, rows_out, failed
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("tickers", nargs="*", help="tickers, e.g. AAPL KO")
@@ -478,10 +732,39 @@ def main(argv=None):
     ap.add_argument("--config", default="trader/config.json")
     ap.add_argument("--offline", metavar="DIR")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--market", help="US or IN (default: \"market\" in the config, TRADER_MARKET, or US)")
+    ap.add_argument("--standalone", action="store_true", help="India: standalone results, not consolidated")
     args = ap.parse_args(argv)
     if not args.tickers and not args.cik:
         ap.print_help()
         return 2
+    market = (args.market or os.environ.get("TRADER_MARKET") or "").strip().upper()
+    if not market and os.path.isfile(args.config):
+        try:
+            with open(args.config, encoding="utf-8") as fh:
+                market = str(json.load(fh).get("market") or "").upper()
+        except (OSError, ValueError, AttributeError):
+            market = ""
+    if market in ("IN", "INDIA", "NSE", "BSE"):
+        if args.cik:
+            print("facts: --cik is for SEC filers; give NSE symbols", file=sys.stderr)
+            return 2
+        results, rows, failed = main_in(args)
+        if args.metrics and rows:
+            existing = {}
+            if os.path.isfile(args.metrics):
+                with open(args.metrics, encoding="utf-8") as fh:
+                    existing = {r["ticker"]: r for r in json.load(fh).get("companies", [])}
+            for r in rows:
+                existing[r["ticker"]] = r
+            folder = os.path.dirname(args.metrics)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            with open(args.metrics, "w", encoding="utf-8") as fh:
+                json.dump({"as_of": _dt.date.today().isoformat(),
+                           "companies": sorted(existing.values(), key=lambda r: r["ticker"])}, fh, indent=2)
+                fh.write("\n")
+        return 0 if results and not failed else (1 if results else 2)
     ua = user_agent(args.user_agent, args.config)
     if not ua and not args.offline:
         print("facts: " + UA_HELP, file=sys.stderr)

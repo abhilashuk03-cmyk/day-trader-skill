@@ -6,12 +6,13 @@ description: >-
   the whole shares that fit inside four limits (max loss per trade, position
   cap, max order, cash after your buffer), says which limit decided it, and
   writes ONE bracket order (entry, stop-loss, take-profit) to
-  trader/orders.json in the exact shape of Alpaca's place_stock_order. A stop
-  too far away for your max loss is a plain refusal, not a smaller order.
-  Nothing is placed. Use when the user says "how many shares", "size this
-  trade", "how much should I buy", "I have $5,000", "I only want to risk $50
-  a trade", "set my rules", "keep 10% in cash", or after /trader-exit writes
-  a plan.
+  trader/orders.json in the exact shape of Alpaca's place_stock_order. A
+  stop too far away for your max loss is a plain refusal, not a smaller
+  order. Nothing is placed. In India it counts brokerage, STT, stamp duty
+  and GST in the max loss. Use when the user says "how many shares", "size
+  this trade", "how much should I buy", "I have $5,000", "I only want to
+  risk $50 a trade", "set my rules", "keep 10% in cash", or after
+  /trader-exit writes a plan.
 argument-hint: "[budget in dollars]"
 ---
 
@@ -147,6 +148,23 @@ a separate config (`--config`) for a long-term split.
 - Every number comes from the config, the plan or the prices. Nothing is guessed.
 - No projections: never say what a trade will make. A target is a plan, not a forecast.
 - Free Yahoo prices are unofficial and can lag. The broker's price is the one that fills.
+
+## India (NSE / BSE)
+
+With `"market": "IN"` start from `config.example.in.json` in this folder. The
+money limits can be written as `*_inr` ("max_loss_per_trade_inr": 500); they
+stand in for the `*_usd` keys. Every amount is in rupees.
+
+Charges count. An intraday round trip pays brokerage, STT (0.025 % on the
+sell), the NSE transaction charge, the SEBI fee, stamp duty (0.003 % on the
+buy) and 18 % GST. The sizer adds the round trip at the stop to the max loss,
+so the shares it picks lose no more than your limit with the charges included,
+and it says what you keep at the target. Defaults are Zerodha's published
+rates (read 2026-12-16); put your broker's in `"charges": {...}`, or
+`"include_charges": false` to leave them out.
+
+The order it writes keeps the same shape; trader-broker turns it into Kite
+calls (an MIS entry, then a stop-loss order).
 
 ## What it never does
 

@@ -36,6 +36,10 @@ company_tickers.json from DIR. The tests use it.
 
 Headlines are leads, not facts: open the story before acting, and treat
 nothing here as advice.
+
+India: --market IN reads the NSE's corporate announcements instead of SEC 8-Ks
+(https://www.nseindia.in/api/corporate-announcements, offline nse-ann-<SYMBOL>.json)
+and Yahoo headlines for SYMBOL.NS. Times print in IST.
 """
 
 import argparse
@@ -48,11 +52,19 @@ import os
 import re
 import sys
 import time
+import http.cookiejar
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
 YAHOO = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=US&lang=en-US"
+YAHOO_IN = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=IN&lang=en-IN"
+NSE_HOME = "https://www.nseindia.in/option-chain"     # a page that hands out the session cookies
+NSE_ANN = "https://www.nseindia.in/api/corporate-announcements?index=equities&symbol=%s"
+NSE_IMPORTANT = re.compile(r"financial result|outcome of board meeting|resignation|acquisition|amalgamation|"
+                           r"merger|insolvency|default|fraud|credit rating|buyback|bonus|split|"
+                           r"change in (?:director|management|auditor)|cessation|delisting|pledge", re.I)
 CHART = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=5m"
 SEC_FEED = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=%s&type=%s"
             "&dateb=&owner=include&count=%d&output=atom")
@@ -109,11 +121,44 @@ def eastern_offset(utc):
     return -4 if start <= naive < end else -5
 
 
-def to_eastern(utc):
-    """Aware or naive UTC -> naive New York wall-clock time."""
+# ---------------------------------------------------------------- market: US (New York) or IN (India)
+# "market": "IN" in trader/config.json, TRADER_MARKET=IN or --market IN. In India the
+# filings are the NSE's corporate announcements instead of SEC 8-Ks, and times print
+# in IST (UTC+5:30 all year).
+
+MARKET = "US"
+TZ = {"US": "ET", "IN": "IST"}
+
+
+def set_market(code):
+    global MARKET
+    code = str(code or "US").strip().upper()
+    code = {"INDIA": "IN", "NSE": "IN", "BSE": "IN", "USA": "US", "NYSE": "US", "NASDAQ": "US"}.get(code, code)
+    if code not in TZ:
+        raise ValueError("market is US or IN, not %r" % code)
+    MARKET = code
+    return code
+
+
+def market_of(flag=None, config_path="trader/config.json"):
+    """--market, then TRADER_MARKET, then "market" in trader/config.json, then US."""
+    if flag:
+        return flag
+    if os.environ.get("TRADER_MARKET"):
+        return os.environ["TRADER_MARKET"]
+    cfg = load_json(config_path) if config_path else None
+    return (cfg or {}).get("market") or "US"
+
+
+def to_local(utc):
+    """Aware or naive UTC -> naive market wall-clock time (New York, or India at +5:30)."""
     if utc.tzinfo is not None:
         utc = utc.astimezone(_dt.timezone.utc)
-    return utc.replace(tzinfo=None) + _dt.timedelta(hours=eastern_offset(utc))
+    hours = 5.5 if MARKET == "IN" else eastern_offset(utc)
+    return utc.replace(tzinfo=None) + _dt.timedelta(hours=hours)
+
+
+to_eastern = to_local   # the old name
 
 
 # ---------------------------------------------------------------- inputs
@@ -192,7 +237,95 @@ class Fetcher(object):
 
 
 def yahoo_symbol(ticker):
-    return ticker.upper().replace(".", "-")
+    """BRK.B -> BRK-B; India: RELIANCE -> RELIANCE.NS (.NS and .BO kept), M&M -> M%26M.NS in a URL."""
+    s = ticker.strip().upper()
+    if MARKET == "IN":
+        s = s if s.endswith((".NS", ".BO")) else s + ".NS"
+    else:
+        s = s.replace(".", "-")
+    return urllib.parse.quote(s, safe=".-^=")
+
+
+def nse_symbol(ticker):
+    s = ticker.strip().upper()
+    return s[:-3] if s.endswith((".NS", ".BO")) else s
+
+
+class NseFetcher(object):
+    """The NSE website answers its API only with the cookies its own pages hand out:
+    one visit to a page first, then the API calls on the same cookie jar."""
+
+    def __init__(self, offline=None, pause=0.5):
+        self.offline = offline
+        self.pause = pause
+        self._opener = None
+
+    def get(self, url, name):
+        if self.offline:
+            path = os.path.join(self.offline, name)
+            if not os.path.isfile(path):
+                raise NewsError("offline: no file %s" % path)
+            with open(path, "rb") as fh:
+                return fh.read()
+        headers = [("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                  "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+                   ("Accept", "*/*"), ("Accept-Language", "en-US,en;q=0.5"),
+                   ("Referer", "https://www.nseindia.in/get-quotes/equity")]
+        try:
+            if self._opener is None:
+                self._opener = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                self._opener.addheaders = headers
+                self._opener.open(NSE_HOME, timeout=30).read()
+            time.sleep(self.pause)
+            with self._opener.open(url, timeout=30) as resp:
+                data = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    data = gzip.decompress(data)
+                return data
+        except urllib.error.HTTPError as exc:
+            raise NewsError("NSE answered HTTP %s (it limits scripts; try again in a minute)" % exc.code)
+        except (urllib.error.URLError, OSError) as exc:
+            raise NewsError("could not reach the NSE website: %s" % getattr(exc, "reason", exc))
+
+
+def parse_nse_time(value):
+    """NSE's "18-Oct-2023 22:11:42" or "2023-10-18 22:11:42", India time -> aware UTC."""
+    value = (value or "").strip()
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%b-%Y %H:%M"):
+        try:
+            d = _dt.datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        return (d - _dt.timedelta(hours=5, minutes=30)).replace(tzinfo=_dt.timezone.utc)
+    return None
+
+
+def parse_nse_announcements(data, ticker):
+    """NSE corporate-announcements JSON (a list) -> items."""
+    try:
+        doc = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+    except ValueError:
+        raise NewsError("NSE announcements for %s are not JSON (the site may have sent a block page)" % ticker)
+    if isinstance(doc, dict):
+        doc = doc.get("data") or []
+    if not isinstance(doc, list):
+        raise NewsError("NSE announcements for %s are not the shape this tool knows" % ticker)
+    out = []
+    for r in doc:
+        if not isinstance(r, dict):
+            continue
+        desc = str(r.get("desc") or "").strip()
+        text = " ".join(str(r.get("attchmntText") or "").split())
+        when = parse_nse_time(r.get("sort_date")) or parse_nse_time(r.get("an_dt"))
+        key = str(r.get("seq_id") or "%s|%s|%s" % (r.get("symbol"), r.get("an_dt"), desc))
+        company = str(r.get("sm_name") or ticker)
+        title = "%s: %s" % (company, desc or "announcement")
+        out.append({"id": "nse:" + key, "source": "NSE filing", "kind": "filing", "form": desc,
+                    "ticker": ticker, "title": title, "summary": text, "items": [],
+                    "important": bool(NSE_IMPORTANT.search(desc + " " + text[:200])),
+                    "link": str(r.get("attchmntFile") or ""), "time": when})
+    return out
 
 
 def cik_map(fetcher, state):
@@ -328,7 +461,7 @@ def mention_patterns(watch):
     pats = {}
     for t, name in watch.items():
         alts = [r"\(%s\)" % re.escape(t), r"\$%s\b" % re.escape(t),
-                r"\b(?:NYSE|NASDAQ|Nasdaq)\s*:\s*%s\b" % re.escape(t)]
+                r"\b(?:NYSE|NASDAQ|Nasdaq|NSE|BSE)\s*:\s*%s\b" % re.escape(nse_symbol(t))]
         if name and len(name) >= 4:
             alts.append(r"\b%s\b" % re.escape(name).replace(r"\ ", r"[\s-]"))
         pats[t] = re.compile("|".join(alts))
@@ -346,7 +479,8 @@ def tag(items, watch):
                 touches.add(t)
         it["touches"] = sorted(touches)
         it["tags"] = [label for label, rx in KEYWORDS if re.search(rx, hay, re.I)]
-        if it["kind"] == "filing" and "2.02" in it.get("items", []) and "earnings" not in it["tags"]:
+        if it["kind"] == "filing" and "earnings" not in it["tags"] and (
+                "2.02" in it.get("items", []) or re.search(r"financial result", it.get("form") or "", re.I)):
             it["tags"].insert(0, "earnings")
     return items
 
@@ -378,14 +512,27 @@ def fingerprint(it):
 
 # ---------------------------------------------------------------- the check
 
-def collect(fetcher, watch, state, sec=True, forms=("8-K",), count=10, errors=None):
+def collect(fetcher, watch, state, sec=True, forms=("8-K",), count=10, errors=None, nse=None):
     errors = [] if errors is None else errors
     items = []
     for t in sorted(watch):
         try:
-            items += parse_rss(fetcher.get(YAHOO % yahoo_symbol(t), "yahoo-%s.xml" % t), t)
+            items += parse_rss(fetcher.get((YAHOO_IN if MARKET == "IN" else YAHOO) % yahoo_symbol(t),
+                                           "yahoo-%s.xml" % t), t)
         except NewsError as exc:
             errors.append("headlines for %s: %s" % (t, exc))
+    if sec and MARKET == "IN":
+        nse = nse or NseFetcher(offline=fetcher.offline)
+        for t in sorted(watch):
+            sym = nse_symbol(t)
+            try:
+                data = nse.get(NSE_ANN % urllib.parse.quote(sym, safe=""), "nse-ann-%s.json" % sym)
+                items += parse_nse_announcements(data, t)
+            except NewsError as exc:
+                errors.append("NSE filings for %s: %s" % (t, exc))
+                if "HTTP 4" in str(exc) or "block page" in str(exc):
+                    break   # the site is refusing scripts right now: do not hammer it
+        return items
     if sec:
         try:
             ciks = cik_map(fetcher, state)
@@ -439,7 +586,7 @@ def render_moves(moves, move_pct=MOVE_PCT):
     out = []
     for m in moves:
         flag = "MOVING" if abs(m["pct"]) >= move_pct else ""
-        when = (" at %s ET" % to_eastern(m["time"]).strftime("%H:%M")) if m.get("time") else ""
+        when = (" at %s %s" % (to_local(m["time"]).strftime("%H:%M"), TZ[MARKET])) if m.get("time") else ""
         out.append("%-6s %s %+.2f%% vs yesterday's close %s%s  %s" % (
             m["ticker"], "{:,.2f}".format(m["price"]), m["pct"], "{:,.2f}".format(m["prev_close"]),
             when, flag))
@@ -453,7 +600,7 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
     if not items:
         out.append("Nothing new.")
     for it in items:
-        when = to_eastern(it["time"]).strftime("%Y-%m-%d %H:%M ET") if it["time"] else "time unknown"
+        when = (to_local(it["time"]).strftime("%Y-%m-%d %H:%M ") + TZ[MARKET]) if it["time"] else "time unknown"
         mark = "!" if it.get("important") else " "
         who = ",".join(it["touches"]) or it["ticker"]
         out.append("%s %s  %-11s %-13s %s" % (mark, when, who, it["source"], it["title"]))
@@ -465,7 +612,7 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
     for e in errors:
         out.append("note: %s" % e)
     out.append("Checked %s. Headlines are leads, not facts; open the story before acting. "
-               "Not financial advice." % to_eastern(now).strftime("%Y-%m-%d %H:%M ET"))
+               "Not financial advice." % (to_local(now).strftime("%Y-%m-%d %H:%M ") + TZ[MARKET]))
     return "\n".join(out) + "\n"
 
 
@@ -488,7 +635,8 @@ def main(argv=None):
     ap.add_argument("--hours", type=float, default=48, help="ignore items older than this")
     ap.add_argument("--all", action="store_true", help="show seen items too")
     ap.add_argument("--forms", default="8-K", help="SEC forms to watch, comma separated")
-    ap.add_argument("--no-sec", action="store_true", help="headlines only")
+    ap.add_argument("--no-sec", action="store_true", help="headlines only (no SEC filings, or no NSE filings in India)")
+    ap.add_argument("--market", help="US or IN (default: \"market\" in the config, TRADER_MARKET, or US)")
     ap.add_argument("--no-moves", action="store_true", help="skip the price line per ticker")
     ap.add_argument("--move-pct", type=float, default=MOVE_PCT, help="flag a move this big (percent)")
     ap.add_argument("--user-agent", help="SEC User-Agent: \"Your Name you@example.com\"")
@@ -498,6 +646,11 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    try:
+        set_market(market_of(args.market, args.config))
+    except ValueError as exc:
+        print("news: %s" % exc, file=sys.stderr)
+        return 2
 
     if args.tickers:
         watch = {t.upper(): None for t in args.tickers}
@@ -514,7 +667,7 @@ def main(argv=None):
     errors = []
     ua = sec_user_agent(args.user_agent, args.config)
     sec = not args.no_sec
-    if sec and not ua and not args.offline:
+    if sec and MARKET == "US" and not ua and not args.offline:
         errors.append("SEC filings skipped: set sec_user_agent in trader/config.json or "
                       "SEC_USER_AGENT (\"Your Name you@example.com\") to include them")
         sec = False
